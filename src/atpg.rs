@@ -115,12 +115,24 @@ pub fn generate_random_comb_patterns(
     seq_patterns.iter().map(|p| p[0].clone()).collect()
 }
 
+/// Fault detections of a contiguous block of patterns, stored sparsely
+///
+/// `entries` holds (fault index, mask) for faults detected by at least one pattern of the
+/// block; bit `i` of the mask is pattern `start + i`. Blocks hold 1 or 64 patterns.
+/// A dense `Vec<Vec<bool>>` (one byte per pattern and fault) needs ~11 GB for 86k patterns
+/// and 127k faults; the sparse form only stores actual detections.
+struct DetectionBlock {
+    start: usize,
+    len: usize,
+    entries: Vec<(u32, u64)>,
+}
+
 /// Handling of the actual test pattern generation
 struct TestPatternGenerator<'a> {
     aig: &'a Network,
     faults: Vec<Fault>,
     patterns: Vec<Vec<bool>>,
-    pattern_detections: Vec<Vec<bool>>,
+    pattern_detections: Vec<DetectionBlock>,
     detection: Vec<bool>,
     rng: SmallRng,
 }
@@ -159,6 +171,20 @@ impl<'a> TestPatternGenerator<'a> {
         }
     }
 
+    /// Record the detections of a block of `len` new patterns, given per-fault masks
+    fn push_detections(&mut self, len: usize, masks: impl Iterator<Item = (usize, u64)>) {
+        let start = self.patterns.len() - len;
+        let entries = masks
+            .filter(|(_, m)| *m != 0)
+            .map(|(f, m)| (f as u32, m))
+            .collect();
+        self.pattern_detections.push(DetectionBlock {
+            start,
+            len,
+            entries,
+        });
+    }
+
     /// Obtain all faults, or only the ones that are not yet detected, and their index
     pub fn get_faults(&self, check_already_detected: bool) -> (Vec<Fault>, Vec<usize>) {
         let mut faults = Vec::new();
@@ -177,13 +203,15 @@ impl<'a> TestPatternGenerator<'a> {
     pub fn add_single_pattern(&mut self, pattern: Vec<bool>, check_already_detected: bool) {
         let (faults, indices) = self.get_faults(check_already_detected);
         let detected = detects_faults(self.aig, &pattern, &faults);
-        let mut det = vec![false; self.nb_faults()];
+        let mut det = Vec::new();
         for (i, d) in zip(indices, detected) {
             self.detection[i] |= d;
-            det[i] = d;
+            if d {
+                det.push((i, 1u64));
+            }
         }
         self.patterns.push(pattern);
-        self.pattern_detections.push(det);
+        self.push_detections(1, det.into_iter());
     }
 
     /// Add a single pattern and random variations to the current set
@@ -207,13 +235,11 @@ impl<'a> TestPatternGenerator<'a> {
     pub fn add_patterns(&mut self, patterns: Vec<u64>, check_already_detected: bool) {
         let (faults, indices) = self.get_faults(check_already_detected);
         let detected = detects_faults_multi(self.aig, &patterns, &faults);
-        let mut det = vec![0; self.nb_faults()];
-        for (i, d) in zip(indices, detected) {
-            self.detection[i] |= d != 0;
-            det[i] = d;
+        for (i, d) in zip(indices.iter(), detected.iter()) {
+            self.detection[*i] |= *d != 0;
         }
         Self::extend_vec(&mut self.patterns, patterns);
-        Self::extend_vec(&mut self.pattern_detections, det);
+        self.push_detections(64, zip(indices.into_iter(), detected.into_iter()));
     }
 
     /// Generate a random pattern and add it to the current set
@@ -226,12 +252,19 @@ impl<'a> TestPatternGenerator<'a> {
 
     /// Check consistency
     pub fn check(&self) {
-        assert_eq!(self.patterns.len(), self.pattern_detections.len());
+        let mut next = 0;
+        for b in &self.pattern_detections {
+            assert_eq!(b.start, next);
+            assert!(b.len == 1 || b.len == 64);
+            for (f, m) in &b.entries {
+                assert!((*f as usize) < self.nb_faults());
+                assert!(b.len == 64 || *m >> b.len == 0);
+            }
+            next += b.len;
+        }
+        assert_eq!(next, self.patterns.len());
         for p in &self.patterns {
             assert_eq!(p.len(), self.aig.nb_inputs());
-        }
-        for p in &self.pattern_detections {
-            assert_eq!(p.len(), self.nb_faults());
         }
         assert_eq!(self.detection.len(), self.nb_faults());
     }
@@ -241,46 +274,33 @@ impl<'a> TestPatternGenerator<'a> {
     /// At the moment we solve it with a simple greedy algorithm,
     /// taking the pattern that detects the most new faults each time.
     pub fn compress_patterns(&mut self) {
-        let mut progress =
-            tqdm!(total = 2 * self.nb_faults() * self.nb_patterns() + self.nb_detected());
+        let mut progress = tqdm!(total = self.nb_detected());
         progress.set_description("Compression progress");
         progress
             .set_bar_format("{desc}{percentage:3.0}%|{animation}| [{elapsed}<{remaining}{postfix}]")
             .unwrap();
         progress.set_postfix(format!("patterns=-"));
         let mut remaining_to_detect = self.nb_detected();
-        let mut it = 0;
 
-        // Which patterns detect a given fault
-        let mut fault_to_patterns = Vec::new();
-        for f in 0..self.nb_faults() {
-            let mut patterns = Vec::new();
-            for p in 0..self.nb_patterns() {
-                if self.pattern_detections[p][f] {
-                    patterns.push(p);
-                }
-                it += 1;
-                if it % 256 == 0 {
-                    progress.update_to(it).unwrap();
+        // Which patterns detect a given fault, and which faults a given pattern detects.
+        // Blocks are in pattern order and entries in fault order, so both lists come out
+        // sorted, exactly as the former dense scan produced them.
+        let mut fault_to_patterns = vec![Vec::new(); self.nb_faults()];
+        let mut pattern_to_faults = vec![Vec::new(); self.nb_patterns()];
+        for b in &self.pattern_detections {
+            for bit in 0..b.len {
+                let p = b.start + bit;
+                for (f, m) in &b.entries {
+                    if (m >> bit) & 1 != 0 {
+                        pattern_to_faults[p].push(*f as usize);
+                    }
                 }
             }
-            fault_to_patterns.push(patterns);
         }
-
-        // Which faults are detected by a given pattern
-        let mut pattern_to_faults = Vec::new();
-        for p in 0..self.nb_patterns() {
-            let mut faults = Vec::new();
-            for f in 0..self.nb_faults() {
-                if self.pattern_detections[p][f] {
-                    faults.push(f);
-                }
-                it += 1;
-                if it % 256 == 0 {
-                    progress.update_to(it).unwrap();
-                }
+        for (p, faults) in pattern_to_faults.iter().enumerate() {
+            for f in faults {
+                fault_to_patterns[*f].push(p);
             }
-            pattern_to_faults.push(faults);
         }
 
         // How many new faults each pattern detects
@@ -290,7 +310,6 @@ impl<'a> TestPatternGenerator<'a> {
         assert_eq!(pattern_to_faults.len(), self.nb_patterns());
 
         let mut selected_patterns = Vec::new();
-        progress.update_to(it).unwrap();
         while remaining_to_detect > 0 {
             // Pick the pattern that detects the most faults
             let best_pattern = nb_detected_by_pattern
@@ -320,9 +339,13 @@ impl<'a> TestPatternGenerator<'a> {
 
         let mut new_patterns = Vec::new();
         let mut new_detections = Vec::new();
-        for p in selected_patterns {
+        for (i, p) in selected_patterns.into_iter().enumerate() {
             new_patterns.push(self.patterns[p].clone());
-            new_detections.push(self.pattern_detections[p].clone());
+            new_detections.push(DetectionBlock {
+                start: i,
+                len: 1,
+                entries: pattern_to_faults[p].iter().map(|f| (*f as u32, 1u64)).collect(),
+            });
         }
         self.patterns = new_patterns;
         self.pattern_detections = new_detections;
