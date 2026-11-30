@@ -3,6 +3,7 @@
 mod fault;
 mod incremental_sim;
 mod simple_sim;
+mod xsim;
 
 use crate::sim::incremental_sim::IncrementalSimulator;
 use crate::Network;
@@ -98,6 +99,38 @@ pub(crate) fn detects_faults_multi(
         detections.push(incr_sim.detects_fault(*f));
     }
     detections
+}
+
+/// Analyze which of a set of patterns detect each fault, with the inputs in `x` held unknown
+///
+/// Three-valued: a pattern detects a fault only if some output is known and different in the
+/// good and faulty circuits, whatever values the unknown inputs take.
+pub(crate) fn detects_faults_multi_x(
+    aig: &Network,
+    pattern: &Vec<u64>,
+    x: &[bool],
+    faults: &Vec<Fault>,
+) -> Vec<u64> {
+    let mut sim = xsim::XSimulator::from_aig(aig);
+    sim.run_initial(pattern, x);
+    faults.iter().map(|f| sim.detects_fault(*f)).collect()
+}
+
+/// Analyze whether a pattern detects a given fault, with the inputs in `x` held unknown
+pub(crate) fn detects_faults_x(
+    aig: &Network,
+    pattern: &Vec<bool>,
+    x: &[bool],
+    faults: &Vec<Fault>,
+) -> Vec<bool> {
+    let multi_pattern = pattern
+        .iter()
+        .map(|b| if *b { !0u64 } else { 0u64 })
+        .collect();
+    detects_faults_multi_x(aig, &multi_pattern, x, faults)
+        .iter()
+        .map(|d| *d != 0)
+        .collect()
 }
 
 /// Analyze whether a pattern detects a given fault

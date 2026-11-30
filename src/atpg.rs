@@ -7,7 +7,10 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::equiv::{difference, prove};
-use crate::sim::{detects_faults, detects_faults_multi, Fault};
+use crate::network::{BinaryType, NaryType, TernaryType};
+use crate::sim::{
+    detects_faults, detects_faults_multi, detects_faults_multi_x, detects_faults_x, Fault,
+};
 use crate::{Gate, Network, Signal};
 
 /// Expose flip_flops as inputs for ATPG
@@ -82,6 +85,175 @@ fn find_pattern_detecting_fault(aig: &Network, fault: Fault) -> Option<Vec<bool>
     ret
 }
 
+/// Dual-rail encoding of a signal: (is one, is zero); both false means unknown (X)
+type Rails = (Signal, Signal);
+
+fn rails_not(r: Rails) -> Rails {
+    (r.1, r.0)
+}
+
+fn rails_nary(n: &mut Network, sigs: Vec<Signal>, tp: NaryType) -> Signal {
+    if sigs.len() == 1 {
+        sigs[0]
+    } else {
+        n.add(Gate::Nary(sigs.into(), tp))
+    }
+}
+
+fn rails_and(n: &mut Network, ins: &[Rails]) -> Rails {
+    let one = rails_nary(n, ins.iter().map(|r| r.0).collect(), NaryType::And);
+    let zero = rails_nary(n, ins.iter().map(|r| r.1).collect(), NaryType::Or);
+    (one, zero)
+}
+
+fn rails_or(n: &mut Network, ins: &[Rails]) -> Rails {
+    let inv: Vec<Rails> = ins.iter().map(|r| rails_not(*r)).collect();
+    rails_not(rails_and(n, &inv))
+}
+
+fn rails_xor2(n: &mut Network, a: Rails, b: Rails) -> Rails {
+    let t1 = n.and(a.0, b.1);
+    let t2 = n.and(a.1, b.0);
+    let one = rails_nary(n, vec![t1, t2], NaryType::Or);
+    let t3 = n.and(a.0, b.0);
+    let t4 = n.and(a.1, b.1);
+    let zero = rails_nary(n, vec![t3, t4], NaryType::Or);
+    (one, zero)
+}
+
+fn rails_xor(n: &mut Network, ins: &[Rails]) -> Rails {
+    let mut acc = ins[0];
+    for r in &ins[1..] {
+        acc = rails_xor2(n, acc, *r);
+    }
+    acc
+}
+
+fn rails_mux(n: &mut Network, s: Rails, a: Rails, b: Rails) -> Rails {
+    let pick = |n: &mut Network, sa: Signal, sb: Signal, ab: Signal, bb: Signal| {
+        let t1 = n.and(sa, ab);
+        let t2 = n.and(sb, bb);
+        let t3 = n.and(ab, bb);
+        rails_nary(n, vec![t1, t2, t3], NaryType::Or)
+    };
+    let one = pick(n, s.0, s.1, a.0, b.0);
+    let zero = pick(n, s.0, s.1, a.1, b.1);
+    (one, zero)
+}
+
+/// Rails of a signal of `aig`, given the rails of its nodes
+fn rails_of(node_rails: &[Rails], x: &[bool], s: Signal) -> Rails {
+    let r = if s.is_constant() {
+        (Signal::zero(), Signal::one())
+    } else if s.is_input() {
+        let i = s.input();
+        if x[i as usize] {
+            (Signal::zero(), Signal::zero())
+        } else {
+            let inp = Signal::from_input(i);
+            (inp, !inp)
+        }
+    } else {
+        node_rails[s.var() as usize]
+    };
+    if s.is_inverted() {
+        rails_not(r)
+    } else {
+        r
+    }
+}
+
+/// Add the dual-rail copy of a combinational network to `n`, optionally with a stuck-at fault
+fn build_rails(n: &mut Network, aig: &Network, x: &[bool], fault: Option<Fault>) -> Vec<Rails> {
+    let const_rails = |v: bool| -> Rails {
+        if v {
+            (Signal::one(), Signal::zero())
+        } else {
+            (Signal::zero(), Signal::one())
+        }
+    };
+    let mut node_rails: Vec<Rails> = Vec::with_capacity(aig.nb_nodes());
+    for i in 0..aig.nb_nodes() {
+        let stuck_in = match fault {
+            Some(Fault::InputStuckAtFault { gate, input, value }) if gate == i => {
+                Some((input, value))
+            }
+            _ => None,
+        };
+        let deps: Vec<Rails> = aig
+            .gate(i)
+            .dependencies()
+            .iter()
+            .enumerate()
+            .map(|(k, s)| match stuck_in {
+                Some((sk, sv)) if sk == k => const_rails(sv),
+                _ => rails_of(&node_rails, x, *s),
+            })
+            .collect();
+        let r = match aig.gate(i) {
+            Gate::Binary(_, BinaryType::And) | Gate::Ternary(_, TernaryType::And) => {
+                rails_and(n, &deps)
+            }
+            Gate::Binary(_, BinaryType::Xor) | Gate::Ternary(_, TernaryType::Xor) => {
+                rails_xor(n, &deps)
+            }
+            Gate::Ternary(_, TernaryType::Maj) => {
+                let one = n.add(Gate::maj(deps[0].0, deps[1].0, deps[2].0));
+                let zero = n.add(Gate::maj(deps[0].1, deps[1].1, deps[2].1));
+                (one, zero)
+            }
+            Gate::Ternary(_, TernaryType::Mux) => rails_mux(n, deps[0], deps[1], deps[2]),
+            Gate::Nary(_, tp) => match tp {
+                NaryType::And => rails_and(n, &deps),
+                NaryType::Or => rails_or(n, &deps),
+                NaryType::Nand => rails_not(rails_and(n, &deps)),
+                NaryType::Nor => rails_not(rails_or(n, &deps)),
+                NaryType::Xor => rails_xor(n, &deps),
+                NaryType::Xnor => rails_not(rails_xor(n, &deps)),
+            },
+            Gate::Buf(_) => deps[0],
+            Gate::Dff(_) | Gate::Lut(_) => {
+                panic!("X-aware ATPG supports combinational networks without LUTs")
+            }
+        };
+        let r = match fault {
+            Some(Fault::OutputStuckAtFault { gate, value }) if gate == i => const_rails(value),
+            _ => r,
+        };
+        node_rails.push(r);
+    }
+    node_rails
+}
+
+/// Find a pattern that detects a fault with the inputs in `x` held unknown
+///
+/// Builds dual-rail good and faulty copies and asks the SAT solver for an assignment where
+/// some output is known in both copies and differs. Values returned for X inputs are ignored.
+fn find_pattern_detecting_fault_x(aig: &Network, x: &[bool], fault: Fault) -> Option<Vec<bool>> {
+    assert!(aig.is_comb());
+    let mut n = Network::new();
+    n.add_inputs(aig.nb_inputs());
+    let good = build_rails(&mut n, aig, x, None);
+    let bad = build_rails(&mut n, aig, x, Some(fault));
+    let mut terms = Vec::new();
+    for o in 0..aig.nb_outputs() {
+        let s = aig.output(o);
+        let g = rails_of(&good, x, s);
+        let f = rails_of(&bad, x, s);
+        terms.push(n.and(g.0, f.1));
+        terms.push(n.and(g.1, f.0));
+    }
+    let d = n.add_canonical(Gate::Nary(terms.into(), NaryType::Or));
+    n.add_output(d);
+    n.make_canonical();
+    n.cleanup();
+    let ret = prove(&n);
+    if let Some(pattern) = &ret {
+        assert_eq!(detects_faults_x(aig, pattern, x, &vec![fault]), vec![true]);
+    }
+    ret
+}
+
 /// Generate random patterns with a given number of timesteps
 pub fn generate_random_seq_patterns(
     nb_inputs: usize,
@@ -135,6 +307,9 @@ struct TestPatternGenerator<'a> {
     pattern_detections: Vec<DetectionBlock>,
     detection: Vec<bool>,
     rng: SmallRng,
+    /// Inputs held unknown (X); empty slice semantics: none
+    x: Vec<bool>,
+    has_x: bool,
 }
 
 impl<'a> TestPatternGenerator<'a> {
@@ -151,9 +326,11 @@ impl<'a> TestPatternGenerator<'a> {
     }
 
     /// Initialize the generator from a network and a seed
-    pub fn from(aig: &'a Network, faults: Vec<Fault>, seed: u64) -> TestPatternGenerator {
+    pub fn from(aig: &'a Network, faults: Vec<Fault>, seed: u64, x: Vec<bool>) -> TestPatternGenerator {
         assert!(aig.is_topo_sorted());
+        assert_eq!(x.len(), aig.nb_inputs());
         let nb_faults = faults.len();
+        let has_x = x.iter().any(|b| *b);
         TestPatternGenerator {
             aig,
             faults: faults,
@@ -161,6 +338,8 @@ impl<'a> TestPatternGenerator<'a> {
             pattern_detections: Vec::new(),
             detection: vec![false; nb_faults],
             rng: SmallRng::seed_from_u64(seed),
+            x,
+            has_x,
         }
     }
 
@@ -202,7 +381,11 @@ impl<'a> TestPatternGenerator<'a> {
     #[allow(dead_code)]
     pub fn add_single_pattern(&mut self, pattern: Vec<bool>, check_already_detected: bool) {
         let (faults, indices) = self.get_faults(check_already_detected);
-        let detected = detects_faults(self.aig, &pattern, &faults);
+        let detected = if self.has_x {
+            detects_faults_x(self.aig, &pattern, &self.x, &faults)
+        } else {
+            detects_faults(self.aig, &pattern, &faults)
+        };
         let mut det = Vec::new();
         for (i, d) in zip(indices, detected) {
             self.detection[i] |= d;
@@ -234,7 +417,11 @@ impl<'a> TestPatternGenerator<'a> {
     /// Add a new set of patterns to the current set
     pub fn add_patterns(&mut self, patterns: Vec<u64>, check_already_detected: bool) {
         let (faults, indices) = self.get_faults(check_already_detected);
-        let detected = detects_faults_multi(self.aig, &patterns, &faults);
+        let detected = if self.has_x {
+            detects_faults_multi_x(self.aig, &patterns, &self.x, &faults)
+        } else {
+            detects_faults_multi(self.aig, &patterns, &faults)
+        };
         for (i, d) in zip(indices.iter(), detected.iter()) {
             self.detection[*i] |= *d != 0;
         }
@@ -386,7 +573,11 @@ impl<'a> TestPatternGenerator<'a> {
             if self.detection[i] {
                 continue;
             }
-            let p = find_pattern_detecting_fault(self.aig, self.faults[i]);
+            let p = if self.has_x {
+                find_pattern_detecting_fault_x(self.aig, &self.x, self.faults[i])
+            } else {
+                find_pattern_detecting_fault(self.aig, self.faults[i])
+            };
             if let Some(pattern) = p {
                 self.add_random_patterns_from(pattern, false);
             } else {
@@ -423,13 +614,29 @@ pub fn generate_comb_test_patterns(
     seed: u64,
     with_redundant_faults: bool,
 ) -> Vec<Vec<bool>> {
+    let x = vec![false; aig.nb_inputs()];
+    generate_comb_test_patterns_x(aig, seed, with_redundant_faults, &x)
+}
+
+/// Generate combinatorial test patterns with some inputs held unknown (X)
+///
+/// Inputs flagged in `x` take no value during test (for example floating pre-bond
+/// cross-die signals). Simulation is three-valued and the SAT miter dual-rail, so every
+/// pattern kept detects its faults whatever the unknown inputs carry.
+pub fn generate_comb_test_patterns_x(
+    aig: &Network,
+    seed: u64,
+    with_redundant_faults: bool,
+    x: &[bool],
+) -> Vec<Vec<bool>> {
     assert!(aig.is_comb());
     let faults = Fault::all(aig);
     let unique_faults = Fault::all_unique(aig);
 
     println!(
-        "Analyzing network with {} inputs, {} outputs, {} gates, {} possible faults, {} unique faults",
+        "Analyzing network with {} inputs ({} held at X), {} outputs, {} gates, {} possible faults, {} unique faults",
         aig.nb_inputs(),
+        x.iter().filter(|b| **b).count(),
         aig.nb_outputs(),
         aig.nb_nodes(),
         faults.len(),
@@ -444,6 +651,7 @@ pub fn generate_comb_test_patterns(
             unique_faults.clone()
         },
         seed,
+        x.to_vec(),
     );
     gen.detect_faults();
     gen.check();
@@ -488,6 +696,7 @@ pub fn report_comb_test_patterns(
             unique_faults.clone()
         },
         0,
+        vec![false; aig.nb_inputs()],
     );
     for pattern in tqdm!(patterns.iter()) {
         // TODO: make it faster by using multi-pattern simulation

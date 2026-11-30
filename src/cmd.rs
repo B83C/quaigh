@@ -1,7 +1,7 @@
 //! Command line interface
 
 use crate::atpg::{
-    expose_dff, generate_comb_test_patterns, generate_random_seq_patterns,
+    expose_dff, generate_comb_test_patterns_x, generate_random_seq_patterns,
     report_comb_test_patterns,
 };
 use crate::equiv::check_equivalence_bounded;
@@ -265,6 +265,41 @@ pub struct AtpgArgs {
     /// Do not remove redundant faults beforehand
     #[arg(long, default_value_t = false)]
     with_redundant_faults: bool,
+
+    /// File listing input names (one per line) that are unknown (X) during test
+    ///
+    /// Only for combinational .bench networks. Simulation becomes three-valued and the
+    /// SAT search dual-rail, so patterns detect faults whatever these inputs carry.
+    #[arg(long)]
+    x_inputs: Option<PathBuf>,
+}
+
+/// Mask of inputs listed by name in `x_file`, in the INPUT order of a .bench network
+fn read_x_inputs(network: &PathBuf, x_file: &PathBuf, nb_inputs: usize) -> Vec<bool> {
+    use std::collections::HashSet;
+    let names: HashSet<String> = std::fs::read_to_string(x_file)
+        .expect("cannot read the X input list")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text = std::fs::read_to_string(network).expect("cannot read the network");
+    let mut mask = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("INPUT(").or_else(|| t.strip_prefix("PINPUT(")) {
+            let name = rest.trim_end_matches(')').trim();
+            mask.push(names.contains(name));
+        }
+    }
+    assert_eq!(
+        mask.len(),
+        nb_inputs,
+        "--x-inputs needs a .bench network with one INPUT line per input"
+    );
+    let found = mask.iter().filter(|b| **b).count();
+    assert_eq!(found, names.len(), "some names in the X input list are not inputs");
+    mask
 }
 
 impl AtpgArgs {
@@ -272,11 +307,24 @@ impl AtpgArgs {
         let mut aig = read_network_file(&self.network);
 
         if self.num_cycles.is_none() && self.num_random.is_none() {
+            let x = match &self.x_inputs {
+                Some(f) => {
+                    assert!(aig.is_comb(), "--x-inputs needs a combinational network");
+                    read_x_inputs(&self.network, f, aig.nb_inputs())
+                }
+                None => vec![false; aig.nb_inputs()],
+            };
             if !aig.is_comb() {
                 println!("Exposing flip-flops for a sequential network");
                 aig = expose_dff(&aig);
             }
-            let patterns = generate_comb_test_patterns(&aig, self.seed, self.with_redundant_faults);
+            let x = if x.len() == aig.nb_inputs() {
+                x
+            } else {
+                vec![false; aig.nb_inputs()]
+            };
+            let patterns =
+                generate_comb_test_patterns_x(&aig, self.seed, self.with_redundant_faults, &x);
             let seq_patterns = patterns.iter().map(|p| vec![p.clone()]).collect();
             write_pattern_file(&self.output, &seq_patterns);
         } else {
