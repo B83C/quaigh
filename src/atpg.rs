@@ -1,5 +1,6 @@
 //! Test pattern generation
 
+use std::collections::{HashMap, HashSet};
 use std::iter::zip;
 
 use kdam::{tqdm, BarExt};
@@ -7,9 +8,10 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::equiv::{difference, prove};
-use crate::network::{BinaryType, NaryType, TernaryType};
+use crate::network::{stats, BinaryType, NaryType, TernaryType};
+use crate::sim::incremental_sim::IncrementalSimulator;
 use crate::sim::{
-    detects_faults, detects_faults_multi, detects_faults_multi_x, detects_faults_x, Fault,
+    detects_faults, detects_faults_multi_x, detects_faults_x, Fault,
 };
 use crate::{Gate, Network, Signal};
 
@@ -83,6 +85,98 @@ fn find_pattern_detecting_fault(aig: &Network, fault: Fault) -> Option<Vec<bool>
         assert_eq!(detects_faults(aig, &pattern, &vec![fault]), vec![true]);
     }
     ret
+}
+
+/// Extraction of the part of a network that matters to detect a given fault
+///
+/// A fault can only be seen at the outputs it reaches, and these only depend on their fanin.
+/// Solving on this subnetwork gives the same answer as solving on the full network, without
+/// copying the full network for each fault.
+struct ConeExtractor {
+    users: Vec<Vec<usize>>,
+    outputs: Vec<Vec<usize>>,
+}
+
+impl ConeExtractor {
+    fn from_aig(aig: &Network) -> ConeExtractor {
+        let mut outputs = vec![Vec::new(); aig.nb_nodes()];
+        for o in 0..aig.nb_outputs() {
+            let s = aig.output(o);
+            if s.is_var() {
+                outputs[s.var() as usize].push(o);
+            }
+        }
+        ConeExtractor {
+            users: stats::gate_users(aig),
+            outputs,
+        }
+    }
+
+    /// Subnetwork with the same inputs and the remapped fault; None if no output is reachable
+    fn extract(&self, aig: &Network, fault: Fault) -> Option<(Network, Fault)> {
+        let start = match fault {
+            Fault::OutputStuckAtFault { gate, .. } => gate,
+            Fault::InputStuckAtFault { gate, .. } => gate,
+        };
+        let mut reached = HashSet::from([start]);
+        let mut stack = vec![start];
+        let mut outputs = Vec::new();
+        while let Some(i) = stack.pop() {
+            outputs.extend(&self.outputs[i]);
+            for &j in &self.users[i] {
+                if reached.insert(j) {
+                    stack.push(j);
+                }
+            }
+        }
+        if outputs.is_empty() {
+            return None;
+        }
+        outputs.sort();
+
+        let mut cone = HashSet::new();
+        for o in &outputs {
+            let v = aig.output(*o).var() as usize;
+            if cone.insert(v) {
+                stack.push(v);
+            }
+        }
+        while let Some(i) = stack.pop() {
+            for s in aig.gate(i).dependencies() {
+                if s.is_var() && cone.insert(s.var() as usize) {
+                    stack.push(s.var() as usize);
+                }
+            }
+        }
+
+        // Increasing order keeps the topological order
+        let mut nodes: Vec<usize> = cone.into_iter().collect();
+        nodes.sort();
+        let index: HashMap<usize, usize> = nodes.iter().enumerate().map(|(n, o)| (*o, n)).collect();
+        let remap = |s: &Signal| -> Signal {
+            if s.is_var() {
+                Signal::from_var(index[&(s.var() as usize)] as u32) ^ s.is_inverted()
+            } else {
+                *s
+            }
+        };
+        let mut sub = Network::new();
+        sub.add_inputs(aig.nb_inputs());
+        for i in &nodes {
+            sub.add(aig.gate(*i).remap_with_ind(|s, _| remap(s)));
+        }
+        for o in &outputs {
+            sub.add_output(remap(&aig.output(*o)));
+        }
+        let gate = index[&start];
+        let sub_fault = match fault {
+            Fault::OutputStuckAtFault { value, .. } => Fault::OutputStuckAtFault { gate, value },
+            Fault::InputStuckAtFault { input, value, .. } => {
+                Fault::InputStuckAtFault { gate, input, value }
+            }
+        };
+        Some((sub, sub_fault))
+    }
 }
 
 /// Dual-rail encoding of a signal: (is one, is zero); both false means unknown (X)
@@ -309,6 +403,8 @@ struct TestPatternGenerator<'a> {
     /// Number of patterns simulated, including those dropped because they detect nothing new
     nb_generated: usize,
     rng: SmallRng,
+    /// Two-valued simulator, kept between calls
+    sim: IncrementalSimulator<'a>,
     /// Inputs held unknown (X); empty slice semantics: none
     x: Vec<bool>,
     has_x: bool,
@@ -341,6 +437,7 @@ impl<'a> TestPatternGenerator<'a> {
             detection: vec![false; nb_faults],
             nb_generated: 0,
             rng: SmallRng::seed_from_u64(seed),
+            sim: IncrementalSimulator::from_aig(aig),
             x,
             has_x,
         }
@@ -403,8 +500,8 @@ impl<'a> TestPatternGenerator<'a> {
             for _ in 0..num_rounds {
                 change &= self.rng.gen::<u64>();
             }
+            change &= !1; // Ensure that the first pattern is the original one
             val ^= change;
-            val &= !1; // Ensure that the first pattern is the original one
             patterns.push(val);
         }
         self.add_patterns(patterns, check_already_detected);
@@ -416,7 +513,8 @@ impl<'a> TestPatternGenerator<'a> {
         let detected = if self.has_x {
             detects_faults_multi_x(self.aig, &patterns, &self.x, &faults)
         } else {
-            detects_faults_multi(self.aig, &patterns, &faults)
+            self.sim.run_initial(&patterns);
+            faults.iter().map(|f| self.sim.detects_fault(*f)).collect()
         };
         let mut useful = 0u64;
         for (i, d) in zip(indices.iter(), detected.iter()) {
@@ -585,16 +683,21 @@ impl<'a> TestPatternGenerator<'a> {
                 100.0 * (self.nb_detected() as f64) / (self.nb_faults() as f64)
             ))
             .unwrap();
+        let cones = ConeExtractor::from_aig(self.aig);
         let mut unobservable = 0;
         for i in 0..self.nb_faults() {
             if self.detection[i] {
                 continue;
             }
-            let p = if self.has_x {
-                find_pattern_detecting_fault_x(self.aig, &self.x, self.faults[i])
-            } else {
-                find_pattern_detecting_fault(self.aig, self.faults[i])
-            };
+            let p = cones
+                .extract(self.aig, self.faults[i])
+                .and_then(|(sub, fault)| {
+                    if self.has_x {
+                        find_pattern_detecting_fault_x(&sub, &self.x, fault)
+                    } else {
+                        find_pattern_detecting_fault(&sub, fault)
+                    }
+                });
             if let Some(pattern) = p {
                 self.add_random_patterns_from(pattern, false);
             } else {
@@ -609,6 +712,9 @@ impl<'a> TestPatternGenerator<'a> {
                 .update_to(self.nb_detected() + unobservable)
                 .unwrap();
         }
+        // Every fault must be either detected or proven undetectable by the SAT solver
+        assert_eq!(self.nb_detected() + unobservable, self.nb_faults());
+        println!("Proven undetectable: {} faults", unobservable);
         progress
             .write(format!(
                 "Generated {} patterns total, detecting {}/{} faults ({:.2}% coverage)",

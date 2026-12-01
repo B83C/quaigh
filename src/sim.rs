@@ -1,7 +1,7 @@
 //! Simulation of a logic network. Faster, multi-pattern simulation methods are available internally.
 
 mod fault;
-mod incremental_sim;
+pub(crate) mod incremental_sim;
 mod simple_sim;
 mod xsim;
 
