@@ -290,7 +290,7 @@ pub fn generate_random_comb_patterns(
 /// Fault detections of a contiguous block of patterns, stored sparsely
 ///
 /// `entries` holds (fault index, mask) for faults detected by at least one pattern of the
-/// block; bit `i` of the mask is pattern `start + i`. Blocks hold 1 or 64 patterns.
+/// block; bit `i` of the mask is pattern `start + i`. Blocks hold 1 to 64 patterns.
 /// A dense `Vec<Vec<bool>>` (one byte per pattern and fault) needs ~11 GB for 86k patterns
 /// and 127k faults; the sparse form only stores actual detections.
 struct DetectionBlock {
@@ -306,6 +306,8 @@ struct TestPatternGenerator<'a> {
     patterns: Vec<Vec<bool>>,
     pattern_detections: Vec<DetectionBlock>,
     detection: Vec<bool>,
+    /// Number of patterns simulated, including those dropped because they detect nothing new
+    nb_generated: usize,
     rng: SmallRng,
     /// Inputs held unknown (X); empty slice semantics: none
     x: Vec<bool>,
@@ -337,16 +339,10 @@ impl<'a> TestPatternGenerator<'a> {
             patterns: Vec::new(),
             pattern_detections: Vec::new(),
             detection: vec![false; nb_faults],
+            nb_generated: 0,
             rng: SmallRng::seed_from_u64(seed),
             x,
             has_x,
-        }
-    }
-
-    /// Extend a vector of boolean vectors with 64 elements at once
-    fn extend_vec(v: &mut Vec<Vec<bool>>, added: Vec<u64>) {
-        for i in 0..64 {
-            v.push(added.iter().map(|d| (d >> i) & 1 != 0).collect());
         }
     }
 
@@ -422,11 +418,32 @@ impl<'a> TestPatternGenerator<'a> {
         } else {
             detects_faults_multi(self.aig, &patterns, &faults)
         };
+        let mut useful = 0u64;
         for (i, d) in zip(indices.iter(), detected.iter()) {
             self.detection[*i] |= *d != 0;
+            useful |= *d;
         }
-        Self::extend_vec(&mut self.patterns, patterns);
-        self.push_detections(64, zip(indices.into_iter(), detected.into_iter()));
+        self.nb_generated += 64;
+
+        // Only keep patterns with at least one recorded detection: compression never selects
+        // the others, and storing them dominates memory on large networks.
+        let kept: Vec<u32> = (0..64).filter(|b| (useful >> b) & 1 != 0).collect();
+        if kept.is_empty() {
+            return;
+        }
+        for b in &kept {
+            self.patterns
+                .push(patterns.iter().map(|w| (w >> b) & 1 != 0).collect());
+        }
+        let compact = |m: u64| -> u64 {
+            kept.iter()
+                .enumerate()
+                .fold(0, |acc, (i, b)| acc | (((m >> b) & 1) << i))
+        };
+        self.push_detections(
+            kept.len(),
+            zip(indices.into_iter(), detected.into_iter().map(compact)),
+        );
     }
 
     /// Generate a random pattern and add it to the current set
@@ -442,7 +459,7 @@ impl<'a> TestPatternGenerator<'a> {
         let mut next = 0;
         for b in &self.pattern_detections {
             assert_eq!(b.start, next);
-            assert!(b.len == 1 || b.len == 64);
+            assert!(b.len >= 1 && b.len <= 64);
             for (f, m) in &b.entries {
                 assert!((*f as usize) < self.nb_faults());
                 assert!(b.len == 64 || *m >> b.len == 0);
@@ -549,7 +566,7 @@ impl<'a> TestPatternGenerator<'a> {
             let nb_detected_before = self.nb_detected();
             self.add_random_patterns(true);
             let nb_detected_after = self.nb_detected();
-            progress.set_postfix(format!("patterns={}, unobservable=-", self.nb_patterns()));
+            progress.set_postfix(format!("patterns={}, unobservable=-", self.nb_generated));
             progress.update_to(self.nb_detected()).unwrap();
             if nb_detected_after == self.nb_faults() {
                 break;
@@ -562,7 +579,7 @@ impl<'a> TestPatternGenerator<'a> {
         progress
             .write(format!(
                 "Generated {} random patterns, detecting {}/{} faults ({:.2}% coverage)",
-                self.nb_patterns(),
+                self.nb_generated,
                 self.nb_detected(),
                 self.nb_faults(),
                 100.0 * (self.nb_detected() as f64) / (self.nb_faults() as f64)
@@ -585,7 +602,7 @@ impl<'a> TestPatternGenerator<'a> {
             }
             progress.set_postfix(format!(
                 "patterns={} unobservable={}",
-                self.nb_patterns(),
+                self.nb_generated,
                 unobservable
             ));
             progress
@@ -595,7 +612,7 @@ impl<'a> TestPatternGenerator<'a> {
         progress
             .write(format!(
                 "Generated {} patterns total, detecting {}/{} faults ({:.2}% coverage)",
-                self.nb_patterns(),
+                self.nb_generated,
                 self.nb_detected(),
                 self.nb_faults(),
                 100.0 * (self.nb_detected() as f64) / (self.nb_faults() as f64)
