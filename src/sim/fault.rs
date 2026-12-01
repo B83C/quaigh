@@ -68,8 +68,10 @@ impl Fault {
                         // Fault covered by a previous output stuck-at fault, because the output is used only once
                         ret.push(Fault::InputStuckAtFault { gate, input, value });
                     }
-                    if g.is_xor_like() || g.is_buf_like() {
-                        // Fault redundant because this is a Xor-like gate: it is equivalent to faults on the output
+                    if g.is_buf_like() {
+                        // Fault redundant because this is a Buf or Not: it is equivalent to a fault on the output.
+                        // This is not true for a Xor: its output also depends on the other inputs, so tests
+                        // for the output faults do not need to toggle this input.
                         ret.push(Fault::InputStuckAtFault { gate, input, value });
                         if is_single_use(s) {
                             ret.push(Fault::OutputStuckAtFault {
@@ -87,9 +89,10 @@ impl Fault {
                         if value == input_inv {
                             ret.push(Fault::InputStuckAtFault { gate, input, value });
                             if is_single_use(s) {
+                                // `value` is seen after the inversion of the signal, if any
                                 ret.push(Fault::OutputStuckAtFault {
                                     gate: s.var() as usize,
-                                    value,
+                                    value: value ^ s.is_inverted(),
                                 });
                             }
                         }
