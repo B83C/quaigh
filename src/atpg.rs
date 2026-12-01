@@ -400,6 +400,8 @@ struct TestPatternGenerator<'a> {
     patterns: Vec<Vec<bool>>,
     pattern_detections: Vec<DetectionBlock>,
     detection: Vec<bool>,
+    /// Number of faults proven undetectable by the SAT solver
+    nb_undetectable: usize,
     /// Number of patterns simulated, including those dropped because they detect nothing new
     nb_generated: usize,
     rng: SmallRng,
@@ -435,6 +437,7 @@ impl<'a> TestPatternGenerator<'a> {
             patterns: Vec::new(),
             pattern_detections: Vec::new(),
             detection: vec![false; nb_faults],
+            nb_undetectable: 0,
             nb_generated: 0,
             rng: SmallRng::seed_from_u64(seed),
             sim: IncrementalSimulator::from_aig(aig),
@@ -712,9 +715,12 @@ impl<'a> TestPatternGenerator<'a> {
                 .update_to(self.nb_detected() + unobservable)
                 .unwrap();
         }
-        // Every fault must be either detected or proven undetectable by the SAT solver
-        assert_eq!(self.nb_detected() + unobservable, self.nb_faults());
-        println!("Proven undetectable: {} faults", unobservable);
+        self.nb_undetectable = unobservable;
+        println!(
+            "Proven undetectable{}: {} faults",
+            if self.has_x { " under X rules" } else { "" },
+            unobservable
+        );
         progress
             .write(format!(
                 "Generated {} patterns total, detecting {}/{} faults ({:.2}% coverage)",
@@ -728,6 +734,25 @@ impl<'a> TestPatternGenerator<'a> {
     }
 }
 
+/// Result of combinatorial test pattern generation
+pub struct TestPatterns {
+    /// Compacted patterns
+    pub patterns: Vec<Vec<bool>>,
+    /// Number of targeted faults
+    pub nb_faults: usize,
+    /// Number of faults detected by the patterns
+    pub nb_detected: usize,
+    /// Number of faults proven undetectable; with X inputs, only under three-valued rules
+    pub nb_undetectable: usize,
+}
+
+impl TestPatterns {
+    /// Whether every targeted fault is either detected or proven undetectable
+    pub fn is_complete(&self) -> bool {
+        self.nb_detected + self.nb_undetectable == self.nb_faults
+    }
+}
+
 /// Generate combinatorial test patterns
 ///
 /// This will generate random test patterns, then try to exercize the remaining faults
@@ -738,7 +763,7 @@ pub fn generate_comb_test_patterns(
     with_redundant_faults: bool,
 ) -> Vec<Vec<bool>> {
     let x = vec![false; aig.nb_inputs()];
-    generate_comb_test_patterns_x(aig, seed, with_redundant_faults, &x)
+    generate_comb_test_patterns_x(aig, seed, with_redundant_faults, &x).patterns
 }
 
 /// Generate combinatorial test patterns with some inputs held unknown (X)
@@ -751,7 +776,7 @@ pub fn generate_comb_test_patterns_x(
     seed: u64,
     with_redundant_faults: bool,
     x: &[bool],
-) -> Vec<Vec<bool>> {
+) -> TestPatterns {
     assert!(aig.is_comb());
     let faults = Fault::all(aig);
     let unique_faults = Fault::all_unique(aig);
@@ -787,7 +812,12 @@ pub fn generate_comb_test_patterns_x(
         gen.nb_faults(),
         100.0 * (gen.nb_detected() as f64) / (gen.nb_faults() as f64)
     );
-    gen.patterns
+    TestPatterns {
+        nb_faults: gen.nb_faults(),
+        nb_detected: gen.nb_detected(),
+        nb_undetectable: gen.nb_undetectable,
+        patterns: gen.patterns,
+    }
 }
 
 /// Analyze combinatorial test patterns
@@ -833,4 +863,148 @@ pub fn report_comb_test_patterns(
         gen.nb_faults(),
         100.0 * (gen.nb_detected() as f64) / (gen.nb_faults() as f64)
     );
+}
+
+/// Exhaustive checks on small random networks: six inputs, so one 64-bit word holds all patterns
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Word of each of the six inputs over all 64 patterns
+    const ALL: [u64; 6] = [
+        0xaaaa_aaaa_aaaa_aaaa,
+        0xcccc_cccc_cccc_cccc,
+        0xf0f0_f0f0_f0f0_f0f0,
+        0xff00_ff00_ff00_ff00,
+        0xffff_0000_ffff_0000,
+        0xffff_ffff_0000_0000,
+    ];
+
+    /// Random network; signals may be inverted, reused, or also be outputs
+    fn random_network(rng: &mut SmallRng) -> Network {
+        let mut aig = Network::new();
+        aig.add_inputs(6);
+        let mut sigs: Vec<Signal> = (0..6).map(Signal::from_input).collect();
+        for _ in 0..rng.gen_range(1..12) {
+            let mut pick = || sigs[rng.gen_range(0..sigs.len())] ^ rng.gen::<bool>();
+            let (a, b, c) = (pick(), pick(), pick());
+            let nary = [
+                NaryType::And,
+                NaryType::Or,
+                NaryType::Nand,
+                NaryType::Nor,
+                NaryType::Xor,
+                NaryType::Xnor,
+            ];
+            let gate = match rng.gen_range(0..12) {
+                0 => Gate::and(a, b),
+                1 => Gate::xor(a, b),
+                2 => Gate::Ternary([a, b, c], TernaryType::And),
+                3 => Gate::Ternary([a, b, c], TernaryType::Xor),
+                4 => Gate::Ternary([a, b, c], TernaryType::Mux),
+                5 => Gate::maj(a, b, c),
+                6 => Gate::Buf(a),
+                k => Gate::Nary(Box::new([a, b, c]), nary[(k - 7) % nary.len()]),
+            };
+            sigs.push(aig.add(gate));
+        }
+        let last = sigs.len() - 1;
+        aig.add_output(sigs[last]);
+        for _ in 0..rng.gen_range(0..3) {
+            aig.add_output(sigs[rng.gen_range(6..sigs.len())] ^ rng.gen::<bool>());
+        }
+        aig
+    }
+
+    fn tests_of(aig: &Network, faults: &Vec<Fault>) -> Vec<u64> {
+        let mut sim = IncrementalSimulator::from_aig(aig);
+        sim.run_initial(&ALL.to_vec());
+        faults.iter().map(|f| sim.detects_fault(*f)).collect()
+    }
+
+    /// Each testable fault that is skipped needs a kept, testable fault whose tests all detect it.
+    /// Otherwise a complete test set for the kept faults can miss it.
+    #[test]
+    fn test_skipped_faults_are_covered() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        for _ in 0..3000 {
+            let aig = random_network(&mut rng);
+            let kept = Fault::all_unique(&aig);
+            let kept_tests = tests_of(&aig, &kept);
+            let all = Fault::all(&aig);
+            for (f, t) in zip(all.iter(), tests_of(&aig, &all)) {
+                let covered = kept_tests.iter().any(|k| *k != 0 && k & !t == 0);
+                assert!(t == 0 || covered, "{f:?} is testable but not covered in\n{aig}");
+            }
+        }
+    }
+
+    /// The SAT search on the fault cone finds a test exactly when one exists
+    #[test]
+    fn test_cone_search_is_exact() {
+        let mut rng = SmallRng::seed_from_u64(2);
+        for _ in 0..60 {
+            let aig = random_network(&mut rng);
+            let cones = ConeExtractor::from_aig(&aig);
+            let all = Fault::all(&aig);
+            for (f, t) in zip(all.iter(), tests_of(&aig, &all)) {
+                let found = cones
+                    .extract(&aig, *f)
+                    .and_then(|(sub, sf)| find_pattern_detecting_fault(&sub, sf));
+                assert_eq!(found.is_some(), t != 0, "{f:?} in\n{aig}");
+                if let Some(p) = found {
+                    assert_eq!(detects_faults(&aig, &p, &vec![*f]), vec![true]);
+                }
+            }
+        }
+    }
+
+    /// X simulation never claims a detection that depends on the X inputs, and the X-aware search
+    /// finds a test exactly when X simulation has one
+    #[test]
+    fn test_x_is_sound_and_search_is_exact() {
+        let mut rng = SmallRng::seed_from_u64(3);
+        for _ in 0..60 {
+            let aig = random_network(&mut rng);
+            let x: Vec<bool> = (0..6).map(|_| rng.gen_range(0..3) == 0).collect();
+            let xbits = (0..6).filter(|i| x[*i]).fold(0usize, |a, i| a | 1 << i);
+            let cones = ConeExtractor::from_aig(&aig);
+            let all = Fault::all(&aig);
+            let known = tests_of(&aig, &all);
+            let with_x = detects_faults_multi_x(&aig, &ALL.to_vec(), &x, &all);
+            for ((f, t), tx) in zip(zip(all.iter(), known), with_x) {
+                for p in (0..64usize).filter(|p| (tx >> p) & 1 != 0) {
+                    for q in (0..64usize).filter(|q| q & !xbits == p & !xbits) {
+                        assert!((t >> q) & 1 != 0, "{f:?} pattern {q} X {x:?} in\n{aig}");
+                    }
+                }
+                let found = cones
+                    .extract(&aig, *f)
+                    .and_then(|(sub, sf)| find_pattern_detecting_fault_x(&sub, &x, sf));
+                assert_eq!(found.is_some(), tx != 0, "{f:?} X {x:?} in\n{aig}");
+            }
+        }
+    }
+
+    /// The pattern found by the solver must be among those simulated
+    #[test]
+    fn test_solver_pattern_is_kept() {
+        // A 6-input AND needs one exact pattern for its output stuck-at 0
+        let mut aig = Network::new();
+        aig.add_inputs(6);
+        let ins: Vec<Signal> = (0..6).map(Signal::from_input).collect();
+        let g = aig.add(Gate::Nary(ins.into(), NaryType::And));
+        aig.add_output(g);
+        let fault = Fault::OutputStuckAtFault {
+            gate: 0,
+            value: false,
+        };
+        for seed in 0..50 {
+            let mut gen =
+                TestPatternGenerator::from(&aig, vec![fault], seed, vec![false; 6]);
+            gen.add_random_patterns_from(vec![true; 6], false);
+            assert_eq!(gen.nb_detected(), 1);
+            assert!(gen.patterns.contains(&vec![true; 6]));
+        }
+    }
 }

@@ -323,10 +323,18 @@ impl AtpgArgs {
             } else {
                 vec![false; aig.nb_inputs()]
             };
-            let patterns =
+            let result =
                 generate_comb_test_patterns_x(&aig, self.seed, self.with_redundant_faults, &x);
-            let seq_patterns = patterns.iter().map(|p| vec![p.clone()]).collect();
+            // Save the patterns before checking the result, so that a long run is never lost
+            let seq_patterns = result.patterns.iter().map(|p| vec![p.clone()]).collect();
             write_pattern_file(&self.output, &seq_patterns);
+            if !result.is_complete() {
+                eprintln!(
+                    "Error: {} faults are neither detected nor proven undetectable. This is a bug; the patterns were saved.",
+                    result.nb_faults - result.nb_detected - result.nb_undetectable
+                );
+                std::process::exit(1);
+            }
         } else {
             println!("Generating only random patterns for multiple cycles");
             let nb_timesteps = self.num_cycles.unwrap_or(1);
