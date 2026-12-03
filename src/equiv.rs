@@ -7,7 +7,7 @@ use rustsat::solvers::SolverResult;
 use rustsat::types::Clause;
 use rustsat::types::Lit;
 use rustsat::types::TernaryVal;
-use rustsat_kissat::Kissat;
+use rustsat_kissat::{Kissat, Limit};
 use volute::Lut;
 
 use crate::network::{BinaryType, NaryType, TernaryType};
@@ -273,6 +273,11 @@ pub fn difference(a: &Network, b: &Network) -> Network {
 ///
 /// Returns the assignment, or None if no such assignment exists.
 pub fn prove(a: &Network) -> Option<Vec<bool>> {
+    prove_limited(a, None).expect("Sat solver couldn't run to completion")
+}
+
+/// Same as `prove`, but gives up after `conflicts` solver conflicts and then returns Err(())
+pub fn prove_limited(a: &Network, conflicts: Option<u32>) -> Result<Option<Vec<bool>>, ()> {
     assert_eq!(a.nb_outputs(), 1);
 
     let clauses = to_cnf(a);
@@ -302,11 +307,14 @@ pub fn prove(a: &Network) -> Option<Vec<bool>> {
     }
     let out = a.output(0);
     if out == Signal::one() {
-        return Some(vec![false; a.nb_inputs()]);
+        return Ok(Some(vec![false; a.nb_inputs()]));
     } else if out == Signal::zero() {
-        return None;
+        return Ok(None);
     }
     solver.add_unit(t[&out]).unwrap();
+    if let Some(c) = conflicts {
+        solver.set_limit(Limit::Conflicts(c));
+    }
 
     let res = solver.solve().unwrap();
     match res {
@@ -320,10 +328,10 @@ pub fn prove(a: &Network) -> Option<Vec<bool>> {
                 };
                 v.push(b);
             }
-            Some(v)
+            Ok(Some(v))
         }
-        SolverResult::Unsat => None,
-        SolverResult::Interrupted => panic!("Sat solver couldn't run to completion"),
+        SolverResult::Unsat => Ok(None),
+        SolverResult::Interrupted => Err(()),
     }
 }
 

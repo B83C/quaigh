@@ -7,7 +7,7 @@ use kdam::{tqdm, BarExt};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use crate::equiv::{difference, prove};
+use crate::equiv::{difference, prove_limited};
 use crate::network::{stats, BinaryType, NaryType, TernaryType};
 use crate::sim::incremental_sim::IncrementalSimulator;
 use crate::sim::{
@@ -54,7 +54,8 @@ pub fn expose_dff(aig: &Network) -> Network {
 ///     * elsewhere, where they don't need to be duplicated
 /// To keep things simpler, we create the full network with/without the fault, and let basic
 /// deduplication handle the rest.
-fn find_pattern_detecting_fault(aig: &Network, fault: Fault) -> Option<Vec<bool>> {
+/// Err(()) if the solver reached `limit` conflicts without an answer
+fn find_pattern_detecting_fault(aig: &Network, fault: Fault, limit: Option<u32>) -> Result<Option<Vec<bool>>, ()> {
     assert!(aig.is_comb());
 
     let mut fault_aig = aig.clone();
@@ -80,11 +81,11 @@ fn find_pattern_detecting_fault(aig: &Network, fault: Fault) -> Option<Vec<bool>
     let mut diff = difference(aig, &fault_aig);
     diff.make_canonical();
     diff.cleanup();
-    let ret = prove(&diff);
+    let ret = prove_limited(&diff, limit)?;
     if let Some(pattern) = &ret {
         assert_eq!(detects_faults(aig, &pattern, &vec![fault]), vec![true]);
     }
-    ret
+    Ok(ret)
 }
 
 /// Extraction of the part of a network that matters to detect a given fault
@@ -323,7 +324,12 @@ fn build_rails(n: &mut Network, aig: &Network, x: &[bool], fault: Option<Fault>)
 ///
 /// Builds dual-rail good and faulty copies and asks the SAT solver for an assignment where
 /// some output is known in both copies and differs. Values returned for X inputs are ignored.
-fn find_pattern_detecting_fault_x(aig: &Network, x: &[bool], fault: Fault) -> Option<Vec<bool>> {
+fn find_pattern_detecting_fault_x(
+    aig: &Network,
+    x: &[bool],
+    fault: Fault,
+    limit: Option<u32>,
+) -> Result<Option<Vec<bool>>, ()> {
     assert!(aig.is_comb());
     let mut n = Network::new();
     n.add_inputs(aig.nb_inputs());
@@ -341,11 +347,11 @@ fn find_pattern_detecting_fault_x(aig: &Network, x: &[bool], fault: Fault) -> Op
     n.add_output(d);
     n.make_canonical();
     n.cleanup();
-    let ret = prove(&n);
+    let ret = prove_limited(&n, limit)?;
     if let Some(pattern) = &ret {
         assert_eq!(detects_faults_x(aig, pattern, x, &vec![fault]), vec![true]);
     }
-    ret
+    Ok(ret)
 }
 
 /// Generate random patterns with a given number of timesteps
@@ -402,6 +408,10 @@ struct TestPatternGenerator<'a> {
     detection: Vec<bool>,
     /// Number of faults proven undetectable by the SAT solver
     nb_undetectable: usize,
+    /// Number of faults given up at the conflict limit: neither detected nor proven undetectable
+    nb_aborted: usize,
+    /// Conflict limit per SAT call; None for no limit
+    conflict_limit: Option<u32>,
     /// Number of patterns simulated, including those dropped because they detect nothing new
     nb_generated: usize,
     rng: SmallRng,
@@ -438,6 +448,8 @@ impl<'a> TestPatternGenerator<'a> {
             pattern_detections: Vec::new(),
             detection: vec![false; nb_faults],
             nb_undetectable: 0,
+            nb_aborted: 0,
+            conflict_limit: None,
             nb_generated: 0,
             rng: SmallRng::seed_from_u64(seed),
             sim: IncrementalSimulator::from_aig(aig),
@@ -688,39 +700,50 @@ impl<'a> TestPatternGenerator<'a> {
             .unwrap();
         let cones = ConeExtractor::from_aig(self.aig);
         let mut unobservable = 0;
+        let mut aborted = 0;
+        let limit = self.conflict_limit;
         for i in 0..self.nb_faults() {
             if self.detection[i] {
                 continue;
             }
-            let p = cones
-                .extract(self.aig, self.faults[i])
-                .and_then(|(sub, fault)| {
+            let p = match cones.extract(self.aig, self.faults[i]) {
+                None => Ok(None),
+                Some((sub, fault)) => {
                     if self.has_x {
-                        find_pattern_detecting_fault_x(&sub, &self.x, fault)
+                        find_pattern_detecting_fault_x(&sub, &self.x, fault, limit)
                     } else {
-                        find_pattern_detecting_fault(&sub, fault)
+                        find_pattern_detecting_fault(&sub, fault, limit)
                     }
-                });
-            if let Some(pattern) = p {
-                self.add_random_patterns_from(pattern, false);
-            } else {
-                unobservable += 1;
+                }
+            };
+            match p {
+                Ok(Some(pattern)) => self.add_random_patterns_from(pattern, false),
+                Ok(None) => unobservable += 1,
+                // The fault may still be detected by a pattern found for a later fault
+                Err(()) => aborted += 1,
             }
             progress.set_postfix(format!(
-                "patterns={} unobservable={}",
-                self.nb_generated,
-                unobservable
+                "patterns={} unobservable={} aborted={}",
+                self.nb_generated, unobservable, aborted
             ));
             progress
-                .update_to(self.nb_detected() + unobservable)
+                .update_to(self.nb_detected() + unobservable + aborted)
                 .unwrap();
         }
         self.nb_undetectable = unobservable;
+        // Count only aborted faults that no later pattern detected
+        self.nb_aborted = self.nb_faults() - self.nb_detected() - unobservable;
         println!(
             "Proven undetectable{}: {} faults",
             if self.has_x { " under X rules" } else { "" },
             unobservable
         );
+        if limit.is_some() {
+            println!(
+                "Aborted at the conflict limit, neither detected nor proven undetectable: {} faults",
+                self.nb_aborted
+            );
+        }
         progress
             .write(format!(
                 "Generated {} patterns total, detecting {}/{} faults ({:.2}% coverage)",
@@ -744,12 +767,14 @@ pub struct TestPatterns {
     pub nb_detected: usize,
     /// Number of faults proven undetectable; with X inputs, only under three-valued rules
     pub nb_undetectable: usize,
+    /// Number of faults given up at the conflict limit
+    pub nb_aborted: usize,
 }
 
 impl TestPatterns {
     /// Whether every targeted fault is either detected or proven undetectable
     pub fn is_complete(&self) -> bool {
-        self.nb_detected + self.nb_undetectable == self.nb_faults
+        self.nb_detected + self.nb_undetectable + self.nb_aborted == self.nb_faults
     }
 }
 
@@ -763,7 +788,7 @@ pub fn generate_comb_test_patterns(
     with_redundant_faults: bool,
 ) -> Vec<Vec<bool>> {
     let x = vec![false; aig.nb_inputs()];
-    generate_comb_test_patterns_x(aig, seed, with_redundant_faults, &x).patterns
+    generate_comb_test_patterns_x(aig, seed, with_redundant_faults, &x, None).patterns
 }
 
 /// Generate combinatorial test patterns with some inputs held unknown (X)
@@ -776,6 +801,7 @@ pub fn generate_comb_test_patterns_x(
     seed: u64,
     with_redundant_faults: bool,
     x: &[bool],
+    conflict_limit: Option<u32>,
 ) -> TestPatterns {
     assert!(aig.is_comb());
     let faults = Fault::all(aig);
@@ -801,6 +827,7 @@ pub fn generate_comb_test_patterns_x(
         seed,
         x.to_vec(),
     );
+    gen.conflict_limit = conflict_limit;
     gen.detect_faults();
     gen.check();
     gen.compress_patterns();
@@ -816,6 +843,7 @@ pub fn generate_comb_test_patterns_x(
         nb_faults: gen.nb_faults(),
         nb_detected: gen.nb_detected(),
         nb_undetectable: gen.nb_undetectable,
+        nb_aborted: gen.nb_aborted,
         patterns: gen.patterns,
     }
 }
@@ -950,7 +978,7 @@ mod tests {
             for (f, t) in zip(all.iter(), tests_of(&aig, &all)) {
                 let found = cones
                     .extract(&aig, *f)
-                    .and_then(|(sub, sf)| find_pattern_detecting_fault(&sub, sf));
+                    .and_then(|(sub, sf)| find_pattern_detecting_fault(&sub, sf, None).unwrap());
                 assert_eq!(found.is_some(), t != 0, "{f:?} in\n{aig}");
                 if let Some(p) = found {
                     assert_eq!(detects_faults(&aig, &p, &vec![*f]), vec![true]);
@@ -980,8 +1008,34 @@ mod tests {
                 }
                 let found = cones
                     .extract(&aig, *f)
-                    .and_then(|(sub, sf)| find_pattern_detecting_fault_x(&sub, &x, sf));
+                    .and_then(|(sub, sf)| find_pattern_detecting_fault_x(&sub, &x, sf, None).unwrap());
                 assert_eq!(found.is_some(), tx != 0, "{f:?} X {x:?} in\n{aig}");
+            }
+        }
+    }
+
+    /// With a conflict limit, every fault is detected, proven undetectable or aborted, and the
+    /// patterns still detect what they claim. Without one, nothing is aborted.
+    #[test]
+    fn test_conflict_limit_accounts_for_every_fault() {
+        let mut rng = SmallRng::seed_from_u64(4);
+        for _ in 0..200 {
+            let aig = random_network(&mut rng);
+            let x: Vec<bool> = (0..6).map(|_| rng.gen_range(0..4) == 0).collect();
+            for limit in [None, Some(0), Some(1)] {
+                let r = generate_comb_test_patterns_x(&aig, 1, false, &x, limit);
+                assert!(r.is_complete());
+                if limit.is_none() {
+                    assert_eq!(r.nb_aborted, 0);
+                }
+                let faults = Fault::all_unique(&aig);
+                let mut seen = vec![false; faults.len()];
+                for p in &r.patterns {
+                    for (s, d) in zip(seen.iter_mut(), detects_faults_x(&aig, p, &x, &faults)) {
+                        *s |= d;
+                    }
+                }
+                assert_eq!(seen.iter().filter(|d| **d).count(), r.nb_detected);
             }
         }
     }

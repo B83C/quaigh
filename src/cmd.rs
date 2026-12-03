@@ -272,6 +272,10 @@ pub struct AtpgArgs {
     /// SAT search dual-rail, so patterns detect faults whatever these inputs carry.
     #[arg(long)]
     x_inputs: Option<PathBuf>,
+
+    /// Give up on a fault after this many SAT conflicts; such faults are reported as aborted
+    #[arg(long)]
+    conflict_limit: Option<u32>,
 }
 
 /// Mask of inputs listed by name in `x_file`, in the INPUT order of a .bench network
@@ -324,7 +328,13 @@ impl AtpgArgs {
                 vec![false; aig.nb_inputs()]
             };
             let result =
-                generate_comb_test_patterns_x(&aig, self.seed, self.with_redundant_faults, &x);
+                generate_comb_test_patterns_x(
+                    &aig,
+                    self.seed,
+                    self.with_redundant_faults,
+                    &x,
+                    self.conflict_limit,
+                );
             // Save the patterns before checking the result, so that a long run is never lost
             let seq_patterns = result.patterns.iter().map(|p| vec![p.clone()]).collect();
             write_pattern_file(&self.output, &seq_patterns);
