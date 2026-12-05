@@ -65,7 +65,7 @@ fn network_from_statements(
     statements: &Vec<Vec<String>>,
     inputs: &Vec<String>,
     outputs: &Vec<String>,
-) -> Result<Network, String> {
+) -> Result<(Network, HashMap<String, Signal>), String> {
     let mut ret = Network::new();
     ret.add_inputs(inputs.len());
 
@@ -145,9 +145,20 @@ fn network_from_statements(
     for o in outputs {
         ret.add_output(name_to_sig[o]);
     }
-    ret.topo_sort();
+    let translation = ret.topo_sort();
     ret.check();
-    Ok(ret)
+    // Signal of each named net in the sorted network
+    let names = name_to_sig
+        .into_iter()
+        .map(|(n, s)| {
+            if s.is_var() {
+                (n, translation[s.var() as usize] ^ s.is_inverted())
+            } else {
+                (n, s)
+            }
+        })
+        .collect();
+    Ok((ret, names))
 }
 
 /// Read a network in .bench format, as used by the ISCAS benchmarks
@@ -169,6 +180,11 @@ fn network_from_statements(
 ///     OUTPUT(x0)
 /// ```
 pub fn read_bench<R: Read>(r: R) -> Result<Network, String> {
+    read_bench_with_names(r).map(|(n, _)| n)
+}
+
+/// Read a network in .bench format, with the signal of each named net (inputs and gates)
+pub fn read_bench_with_names<R: Read>(r: R) -> Result<(Network, HashMap<String, Signal>), String> {
     let mut statements = Vec::new();
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();

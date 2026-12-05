@@ -8,7 +8,7 @@ mod utils;
 use std::fs::File;
 use std::path::PathBuf;
 
-pub use bench::{read_bench, write_bench};
+pub use bench::{read_bench, read_bench_with_names, write_bench};
 pub use blif::{read_blif, write_blif};
 pub use patterns::{read_patterns, write_patterns};
 

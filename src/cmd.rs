@@ -1,13 +1,15 @@
 //! Command line interface
 
 use crate::atpg::{
-    expose_dff, generate_comb_test_patterns_x, generate_random_seq_patterns,
-    report_comb_test_patterns,
+    expose_dff, generate_comb_test_patterns_for, generate_comb_test_patterns_x,
+    generate_random_seq_patterns, report_comb_test_patterns,
 };
 use crate::equiv::check_equivalence_bounded;
 use crate::io::{read_network_file, read_pattern_file, write_network_file, write_pattern_file};
 use crate::optim;
 use crate::sim::simulate;
+use crate::sim::Fault;
+use crate::{Network, Signal};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -276,6 +278,78 @@ pub struct AtpgArgs {
     /// Give up on a fault after this many SAT conflicts; such faults are reported as aborted
     #[arg(long)]
     conflict_limit: Option<u32>,
+
+    /// Target only the stuck-at faults listed in this file, one per line, by .bench net name:
+    /// `<net> <value>` for a stem fault, `<gate> <pin> <value>` for a fault on input `pin`
+    /// (0-based) of `gate`. A stem fault on a primary input is targeted on each pin it feeds.
+    ///
+    /// Patterns then detect the listed faults only: use it to grade a fault sample, not to
+    /// produce a complete test set.
+    #[arg(long)]
+    faults_file: Option<PathBuf>,
+}
+
+/// Target faults listed by net name in `file`, for the .bench network read with `names`
+fn read_target_faults(
+    aig: &Network,
+    names: &std::collections::HashMap<String, Signal>,
+    file: &PathBuf,
+) -> Vec<Fault> {
+    let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); aig.nb_inputs()];
+    for g in 0..aig.nb_nodes() {
+        for (k, d) in aig.gate(g).dependencies().iter().enumerate() {
+            if d.is_input() {
+                users[d.input() as usize].push((g, k));
+            }
+        }
+    }
+    let lit = |s: &Signal, v: bool| v ^ s.is_inverted();
+    let mut ret = Vec::new();
+    let text = std::fs::read_to_string(file).expect("cannot read the fault list");
+    for line in text.lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.is_empty() {
+            continue;
+        }
+        let net = names
+            .get(p[0])
+            .unwrap_or_else(|| panic!("unknown net {} in the fault list", p[0]));
+        let value = p[p.len() - 1] == "1";
+        match p.len() {
+            2 => {
+                if net.is_var() {
+                    ret.push(Fault::OutputStuckAtFault {
+                        gate: net.var() as usize,
+                        value: lit(net, value),
+                    });
+                } else if net.is_input() {
+                    for (g, k) in &users[net.input() as usize] {
+                        let d = aig.gate(*g).dependencies()[*k];
+                        ret.push(Fault::InputStuckAtFault {
+                            gate: *g,
+                            input: *k,
+                            value: lit(&d, value),
+                        });
+                    }
+                }
+            }
+            3 => {
+                assert!(net.is_var(), "{} is not a gate", p[0]);
+                let gate = net.var() as usize;
+                let input: usize = p[1].parse().expect("bad pin number");
+                let d = aig.gate(gate).dependencies()[input];
+                if !d.is_constant() {
+                    ret.push(Fault::InputStuckAtFault {
+                        gate,
+                        input,
+                        value: lit(&d, value),
+                    });
+                }
+            }
+            _ => panic!("bad line in the fault list: {line}"),
+        }
+    }
+    ret
 }
 
 /// Mask of inputs listed by name in `x_file`, in the INPUT order of a .bench network
@@ -291,7 +365,10 @@ fn read_x_inputs(network: &PathBuf, x_file: &PathBuf, nb_inputs: usize) -> Vec<b
     let mut mask = Vec::new();
     for line in text.lines() {
         let t = line.trim();
-        if let Some(rest) = t.strip_prefix("INPUT(").or_else(|| t.strip_prefix("PINPUT(")) {
+        if let Some(rest) = t
+            .strip_prefix("INPUT(")
+            .or_else(|| t.strip_prefix("PINPUT("))
+        {
             let name = rest.trim_end_matches(')').trim();
             mask.push(names.contains(name));
         }
@@ -302,13 +379,27 @@ fn read_x_inputs(network: &PathBuf, x_file: &PathBuf, nb_inputs: usize) -> Vec<b
         "--x-inputs needs a .bench network with one INPUT line per input"
     );
     let found = mask.iter().filter(|b| **b).count();
-    assert_eq!(found, names.len(), "some names in the X input list are not inputs");
+    assert_eq!(
+        found,
+        names.len(),
+        "some names in the X input list are not inputs"
+    );
     mask
 }
 
 impl AtpgArgs {
     pub fn run(&self) {
-        let mut aig = read_network_file(&self.network);
+        let (mut aig, targets) = match &self.faults_file {
+            Some(f) => {
+                let file = std::fs::File::open(&self.network).expect("cannot open the network");
+                let (aig, names) = crate::io::read_bench_with_names(file)
+                    .expect("--faults-file needs a .bench network");
+                assert!(aig.is_comb(), "--faults-file needs a combinational network");
+                let t = read_target_faults(&aig, &names, f);
+                (aig, Some(t))
+            }
+            None => (read_network_file(&self.network), None),
+        };
 
         if self.num_cycles.is_none() && self.num_random.is_none() {
             let x = match &self.x_inputs {
@@ -327,14 +418,19 @@ impl AtpgArgs {
             } else {
                 vec![false; aig.nb_inputs()]
             };
-            let result =
-                generate_comb_test_patterns_x(
+            let result = match targets {
+                Some(t) => {
+                    println!("Targeting {} listed faults", t.len());
+                    generate_comb_test_patterns_for(&aig, self.seed, t, &x, self.conflict_limit)
+                }
+                None => generate_comb_test_patterns_x(
                     &aig,
                     self.seed,
                     self.with_redundant_faults,
                     &x,
                     self.conflict_limit,
-                );
+                ),
+            };
             // Save the patterns before checking the result, so that a long run is never lost
             let seq_patterns = result.patterns.iter().map(|p| vec![p.clone()]).collect();
             write_pattern_file(&self.output, &seq_patterns);

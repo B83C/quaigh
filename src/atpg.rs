@@ -10,9 +10,7 @@ use rand::{Rng, SeedableRng};
 use crate::equiv::{difference, prove_limited};
 use crate::network::{stats, BinaryType, NaryType, TernaryType};
 use crate::sim::incremental_sim::IncrementalSimulator;
-use crate::sim::{
-    detects_faults, detects_faults_multi_x, detects_faults_x, Fault,
-};
+use crate::sim::{detects_faults, detects_faults_multi_x, detects_faults_x, Fault};
 use crate::{Gate, Network, Signal};
 
 /// Expose flip_flops as inputs for ATPG
@@ -55,7 +53,11 @@ pub fn expose_dff(aig: &Network) -> Network {
 /// To keep things simpler, we create the full network with/without the fault, and let basic
 /// deduplication handle the rest.
 /// Err(()) if the solver reached `limit` conflicts without an answer
-fn find_pattern_detecting_fault(aig: &Network, fault: Fault, limit: Option<u32>) -> Result<Option<Vec<bool>>, ()> {
+fn find_pattern_detecting_fault(
+    aig: &Network,
+    fault: Fault,
+    limit: Option<u32>,
+) -> Result<Option<Vec<bool>>, ()> {
     assert!(aig.is_comb());
 
     let mut fault_aig = aig.clone();
@@ -436,7 +438,12 @@ impl<'a> TestPatternGenerator<'a> {
     }
 
     /// Initialize the generator from a network and a seed
-    pub fn from(aig: &'a Network, faults: Vec<Fault>, seed: u64, x: Vec<bool>) -> TestPatternGenerator {
+    pub fn from(
+        aig: &'a Network,
+        faults: Vec<Fault>,
+        seed: u64,
+        x: Vec<bool>,
+    ) -> TestPatternGenerator {
         assert!(aig.is_topo_sorted());
         assert_eq!(x.len(), aig.nb_inputs());
         let nb_faults = faults.len();
@@ -661,7 +668,10 @@ impl<'a> TestPatternGenerator<'a> {
             new_detections.push(DetectionBlock {
                 start: i,
                 len: 1,
-                entries: pattern_to_faults[p].iter().map(|f| (*f as u32, 1u64)).collect(),
+                entries: pattern_to_faults[p]
+                    .iter()
+                    .map(|f| (*f as u32, 1u64))
+                    .collect(),
             });
         }
         self.patterns = new_patterns;
@@ -817,16 +827,29 @@ pub fn generate_comb_test_patterns_x(
         unique_faults.len(),
     );
 
-    let mut gen = TestPatternGenerator::from(
-        aig,
-        if with_redundant_faults {
-            faults.clone()
-        } else {
-            unique_faults.clone()
-        },
-        seed,
-        x.to_vec(),
-    );
+    let targets = if with_redundant_faults {
+        faults
+    } else {
+        unique_faults
+    };
+    generate_comb_test_patterns_for(aig, seed, targets, x, conflict_limit)
+}
+
+/// Generate combinatorial test patterns for a given list of target faults
+///
+/// Only these faults are targeted, by random patterns then SAT; patterns are kept only if they
+/// detect one of them. Used to grade a fault sample without running ATPG on every fault.
+pub fn generate_comb_test_patterns_for(
+    aig: &Network,
+    seed: u64,
+    mut targets: Vec<Fault>,
+    x: &[bool],
+    conflict_limit: Option<u32>,
+) -> TestPatterns {
+    assert!(aig.is_comb());
+    targets.sort();
+    targets.dedup();
+    let mut gen = TestPatternGenerator::from(aig, targets, seed, x.to_vec());
     gen.conflict_limit = conflict_limit;
     gen.detect_faults();
     gen.check();
@@ -962,7 +985,10 @@ mod tests {
             let all = Fault::all(&aig);
             for (f, t) in zip(all.iter(), tests_of(&aig, &all)) {
                 let covered = kept_tests.iter().any(|k| *k != 0 && k & !t == 0);
-                assert!(t == 0 || covered, "{f:?} is testable but not covered in\n{aig}");
+                assert!(
+                    t == 0 || covered,
+                    "{f:?} is testable but not covered in\n{aig}"
+                );
             }
         }
     }
@@ -1006,9 +1032,9 @@ mod tests {
                         assert!((t >> q) & 1 != 0, "{f:?} pattern {q} X {x:?} in\n{aig}");
                     }
                 }
-                let found = cones
-                    .extract(&aig, *f)
-                    .and_then(|(sub, sf)| find_pattern_detecting_fault_x(&sub, &x, sf, None).unwrap());
+                let found = cones.extract(&aig, *f).and_then(|(sub, sf)| {
+                    find_pattern_detecting_fault_x(&sub, &x, sf, None).unwrap()
+                });
                 assert_eq!(found.is_some(), tx != 0, "{f:?} X {x:?} in\n{aig}");
             }
         }
@@ -1054,8 +1080,7 @@ mod tests {
             value: false,
         };
         for seed in 0..50 {
-            let mut gen =
-                TestPatternGenerator::from(&aig, vec![fault], seed, vec![false; 6]);
+            let mut gen = TestPatternGenerator::from(&aig, vec![fault], seed, vec![false; 6]);
             gen.add_random_patterns_from(vec![true; 6], false);
             assert_eq!(gen.nb_detected(), 1);
             assert!(gen.patterns.contains(&vec![true; 6]));
